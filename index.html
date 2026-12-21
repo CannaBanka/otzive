@@ -408,9 +408,9 @@
     <div id="formMessage" class="form-message" role="alert" aria-live="polite"></div>
     <div class="order-group">
       <label for="orderNumber" class="field-label">Номер замовлення</label>
-      <input type="text" id="orderNumber" placeholder="Введіть номер замовлення" required autocomplete="off" />
+      <input type="text" id="orderNumber" inputmode="numeric" placeholder="Введіть номер замовлення" required autocomplete="off" />
       <label for="orderPin" class="field-label">PIN-код</label>
-      <input type="password" id="orderPin" placeholder="Введіть PIN-код" required autocomplete="off" />
+      <input type="password" id="orderPin" inputmode="numeric" placeholder="Введіть PIN-код" required autocomplete="off" />
       <div class="hint-text">Номер замовлення та PIN-код ви отримуєте після оформлення замовлення.</div>
     </div>
     <input type="text" id="name" placeholder="Ваше ім'я" required autocomplete="name" />
@@ -477,14 +477,22 @@
     const ratingFill = document.getElementById('ratingFill');
     const filterRating = document.getElementById('filterRating');
 
-    reviewForm.addEventListener('submit', e => {
+    async function checkPair(number, pin) {
+      if (!/^[0-9]{10}$/.test(number) || !/^[0-9]{8}$/.test(pin)) return false;
+      const salt = Uint8Array.from(atob('BLCFjRNZQ4DYUmI3OfT0Sg=='), c => c.charCodeAt(0));
+      const material = await crypto.subtle.importKey('raw',
+        new TextEncoder().encode(number + ':' + pin), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        {name:'PBKDF2', hash:'SHA-256', salt, iterations:600000}, material, 256);
+      return btoa(String.fromCharCode(...new Uint8Array(bits))) === 'ci6oY37S5QjefvhpxvFTMyRMJkcWOBvlJM7/kHf0+9E=';
+    }
+
+    reviewForm.addEventListener('submit', async e => {
       e.preventDefault();
-      // Перевірка номера замовлення та PIN (тільки один адмінський набір)
+      const button = reviewForm.querySelector('button[type="submit"]');
+      if (button.disabled) return;
       const orderNumber = document.getElementById('orderNumber').value.trim();
       const orderPin = document.getElementById('orderPin').value.trim();
-      // Задайте тут бажані адмін-креденшели
-      const ADMIN_ORDER = '2008';
-      const ADMIN_PIN = '4422';
       // Функція показу повідомлення у формі
       function showFormMessage(text, type = 'error') {
         const box = document.getElementById('formMessage');
@@ -501,10 +509,6 @@
         }, 5000);
       }
 
-      if (orderNumber !== ADMIN_ORDER || orderPin !== ADMIN_PIN) {
-        showFormMessage('❌ Невірний номер замовлення або PIN. Введіть коректні дані для додавання відгуку.', 'error');
-        return;
-      }
       const name = document.getElementById('name').value.trim();
       const message = document.getElementById('message').value.trim();
       const rating = parseInt(document.getElementById('rating').value);
@@ -513,20 +517,38 @@
         showFormMessage('⚠️ Будь ласка, заповніть всі поля, окрім фото.', 'error');
         return;
       }
-      const newReviewRef = db.ref('reviews').push();
-      newReviewRef.set({
-        name,
-        message,
-        rating,
-        photoUrl: photoUrl || null,
-        // Оскільки лише адміністратор може додавати відгуки через цей інтерфейс,
-        // ставимо відразу approved: true
-        approved: true,
-        timestamp: Date.now()
-      });
-      showFormMessage('✅ Дякуємо! Відгук додано та опубліковано.', 'success');
-      reviewForm.reset();
+      button.disabled = true;
+      const previous = button.textContent;
+      button.textContent = 'Перевірка…';
+      try {
+        if (!window.crypto?.subtle) {
+          showFormMessage('Відкрийте сторінку через HTTPS у сучасному браузері.');
+          return;
+        }
+        if (!await checkPair(orderNumber, orderPin)) {
+          showFormMessage('Неправильний номер замовлення або PIN-код.');
+          return;
+        }
+        button.textContent = 'Надсилання…';
+        await db.ref('reviews').push().set({
+          name, message, rating, photoUrl: photoUrl || null,
+          approved: true, timestamp: Date.now()
+        });
+        showFormMessage('✅ Дякуємо! Відгук додано та опубліковано.', 'success');
+        reviewForm.reset();
+      } catch {
+        showFormMessage('Не вдалося надіслати відгук. Перевірте підключення та повторіть спробу.');
+      } finally {
+        button.disabled = false;
+        button.textContent = previous;
+      }
     });
+
+    function escapeReview(value) {
+      const node = document.createElement('span');
+      node.textContent = String(value ?? '');
+      return node.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+    }
 
     function stars(count) {
       return '★'.repeat(count) + '☆'.repeat(5 - count);
@@ -590,7 +612,10 @@
         const reviewsArray = [];
 
         snapshot.forEach(childSnapshot => {
-          const review = childSnapshot.val();
+          const raw = childSnapshot.val();
+          if (!raw || typeof raw.name !== 'string' || !Number.isInteger(Number(raw.rating)) ||
+              raw.rating < 1 || raw.rating > 5) return;
+          const review = {...raw, rating: Number(raw.rating), photoUrl: typeof raw.photoUrl === 'string' ? raw.photoUrl : ''};
           const passesFilter =
             filterValue === 'all' ||
             review.rating === parseInt(filterValue);
@@ -612,19 +637,20 @@
           div.className = 'review';
           const initials = (review.name || '').split(' ').map(s=>s[0]||'').join('').slice(0,2).toUpperCase();
           const avatarStyle = avatarGradient(review.name);
-          const photo = normalizeUrl(review.photoUrl || '');
+          const url = normalizeUrl(review.photoUrl || '');
+          const photo = /^https?:[/][/]/i.test(url) ? escapeReview(url) : '';
           div.innerHTML = `
             <div class="meta">
-              <div class="avatar" aria-hidden="true" style="${avatarStyle}">${initials || 'U'}</div>
+              <div class="avatar" aria-hidden="true" style="${avatarStyle}">${escapeReview(initials || 'U')}</div>
               <div class="meta-text">
-                <strong class="name">${review.name}</strong>
+                <strong class="name">${escapeReview(review.name)}</strong>
                 <div class="stars" title="Рейтинг: ${review.rating}">${stars(review.rating)}</div>
               </div>
-              <span class="review-date">${formattedDate}</span>
+              <span class="review-date">${escapeReview(formattedDate)}</span>
             </div>
-            <p class="message">${review.message}</p>
-            ${photo ? `<img src="${photo}" alt="Фото від ${review.name}" loading="lazy" onerror="this.style.display='none'" />` : ''}
-            ${review.adminReply ? `<div class="admin-reply"><strong>Адміністратор:</strong><br>${review.adminReply}</div>` : ''}
+            <p class="message">${escapeReview(review.message)}</p>
+            ${photo ? `<img src="${photo}" alt="Фото від ${escapeReview(review.name)}" loading="lazy" onerror="this.style.display='none'" />` : ''}
+            ${review.adminReply ? `<div class="admin-reply"><strong>Адміністратор:</strong><br>${escapeReview(review.adminReply)}</div>` : ''}
           `;
           approvedReviewsDiv.appendChild(div);
         });
